@@ -1,0 +1,31 @@
+name: Restaurar imagen de vista previa
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/restore-preview.yml
+      - og-preview.jpg.b64
+
+permissions:
+  contents: write
+
+jobs:
+  restore-preview:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Decodificar y verificar og-preview.jpg
+        run: |
+          set -euo pipefail
+          base64 -d og-preview.jpg.b64 > og-preview.jpg
+          echo "57e2b7060dcd63a1fa65c0325edb14db5eb9f1d31fad3c03a41d867ef4733691  og-preview.jpg" | sha256sum -c -
+      - name: Guardar imagen y eliminar archivo temporal
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add og-preview.jpg
+          git rm og-preview.jpg.b64
+          git commit -m "Restaurar og-preview.jpg binario y quitar archivo temporal"
+          git push
