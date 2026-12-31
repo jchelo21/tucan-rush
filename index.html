@@ -398,22 +398,33 @@ function prep(g){
   return prepared.get(g);
 }
 const _m=new THREE.Matrix4(),_q=new THREE.Quaternion(),_e=new THREE.Euler(),_v=new THREE.Vector3(),_n=new THREE.Vector3(),_s=new THREE.Vector3(),_p=new THREE.Vector3(),_nm=new THREE.Matrix3();
+let cameraGroupSerial=0;
 class Builder{
-  constructor(){this.parts=new Map();}
+  constructor(){this.parts=new Map();this.groupId=0;}
+  whole(fn){
+    if(this.groupId)return fn();
+    this.groupId=++cameraGroupSerial;
+    try{return fn();}finally{this.groupId=0;}
+  }
   add(g,color,x,y,z,sx=1,sy=1,sz=1,ry=0,rx=0,rz=0,mat=plainMat,uvScale=0){
-    if(!this.parts.has(mat))this.parts.set(mat,{p:[],n:[],c:[],u:[]});
+    if(!this.parts.has(mat))this.parts.set(mat,{p:[],n:[],c:[],u:[],ranges:[]});
     const part=this.parts.get(mat),geo=prep(g);
     _e.set(rx,ry,rz);_q.setFromEuler(_e);
     _m.compose(_p.set(x,y,z),_q,_s.set(sx,sy,sz));
     _nm.getNormalMatrix(_m);
     const pos=geo.attributes.position,nor=geo.attributes.normal,uv=geo.attributes.uv;
     const col=new THREE.Color(color);
+    const start=part.p.length/3;
+    let x0=Infinity,y0=Infinity,z0=Infinity,x1=-Infinity,y1=-Infinity,z1=-Infinity;
     for(let i=0;i<pos.count;i++){
       _v.fromBufferAttribute(pos,i).applyMatrix4(_m);
+      if(_v.x<x0)x0=_v.x;if(_v.y<y0)y0=_v.y;if(_v.z<z0)z0=_v.z;
+      if(_v.x>x1)x1=_v.x;if(_v.y>y1)y1=_v.y;if(_v.z>z1)z1=_v.z;
       _n.fromBufferAttribute(nor,i).applyMatrix3(_nm).normalize();
       part.p.push(_v.x,_v.y,_v.z);part.n.push(_n.x,_n.y,_n.z);part.c.push(col.r,col.g,col.b);
       if(uvScale)part.u.push(uv.getX(i)*uvScale,uv.getY(i)*uvScale);else part.u.push(uv.getX(i),uv.getY(i));
     }
+    part.ranges.push({start,count:pos.count,group:this.groupId,min:[x0,y0,z0],max:[x1,y1,z1]});
     return this;
   }
   // cylinder/box between two points (along its Y axis)
@@ -433,10 +444,100 @@ class Builder{
       g.setAttribute('color',new THREE.Float32BufferAttribute(p.c,3));
       g.setAttribute('uv',new THREE.Float32BufferAttribute(p.u,2));
       g.computeBoundingSphere();
+      g.userData.ranges=p.ranges;
       group.add(new THREE.Mesh(g,mat));
     }
     return group;
   }
+}
+
+// ---------------------------------------------------------------- camera clearance
+// Fade world objects that come too close to the camera or hide the toucan.
+const cameraFadeUniforms={
+  uFadeFocus:{value:new THREE.Vector3()},
+  uFadeEnabled:{value:0}
+};
+function prepareCameraFade(group,mode=1){
+  const groups=new Map(),done=new Set();
+  group.traverse(o=>{
+    if(!o.isMesh)return;
+    const ranges=o.geometry.userData.ranges;
+    if(!ranges)return;
+    for(const r of ranges){
+      if(!r.group)continue;
+      const g=groups.get(r.group);
+      if(!g)groups.set(r.group,{min:r.min.slice(),max:r.max.slice()});
+      else for(let k=0;k<3;k++){g.min[k]=Math.min(g.min[k],r.min[k]);g.max[k]=Math.max(g.max[k],r.max[k]);}
+    }
+  });
+  group.traverse(o=>{
+    if(!o.isMesh)return;
+    const geo=o.geometry,ranges=geo.userData.ranges;
+    if(!ranges||done.has(geo))return;
+    done.add(geo);
+    const n=geo.attributes.position.count;
+    const centers=new Float32Array(n*3),extents=new Float32Array(n*4);
+    for(const r of ranges){
+      const b=r.group?groups.get(r.group):r;
+      // Keep roads, sidewalks and low ground decoration unchanged.
+      const m=(mode===1&&b.max[1]<=1.0)?0:(mode===3?1:mode);
+      for(let i=r.start;i<r.start+r.count;i++){
+        for(let k=0;k<3;k++){
+          centers[i*3+k]=(b.min[k]+b.max[k])/2;
+          extents[i*4+k]=(b.max[k]-b.min[k])/2;
+        }
+        extents[i*4+3]=m;
+      }
+    }
+    geo.setAttribute('fadeCenter',new THREE.BufferAttribute(centers,3));
+    geo.setAttribute('fadeExtent',new THREE.BufferAttribute(extents,4));
+    delete geo.userData.ranges;
+  });
+}
+function installCameraFade(mat){
+  mat.onBeforeCompile=shader=>{
+    Object.assign(shader.uniforms,cameraFadeUniforms);
+    shader.vertexShader=shader.vertexShader
+      .replace('#include <common>',`#include <common>
+attribute vec3 fadeCenter;
+attribute vec4 fadeExtent;
+uniform vec3 uFadeFocus;
+uniform float uFadeEnabled;
+varying float vCameraFade;
+float fadeBoxDistance(vec3 p,vec3 c,vec3 e){
+  return length(max(abs(p-c)-e,vec3(0.0)));
+}`)
+      .replace('#include <begin_vertex>',`#include <begin_vertex>
+vCameraFade=0.0;
+if(uFadeEnabled>0.5&&fadeExtent.w>0.5){
+  vec3 fc=(modelMatrix*vec4(fadeCenter,1.0)).xyz;
+  mat3 fm=mat3(modelMatrix);
+  vec3 fe=abs(fm[0])*fadeExtent.x+abs(fm[1])*fadeExtent.y+abs(fm[2])*fadeExtent.z;
+  vec3 seg=uFadeFocus-cameraPosition;
+  float reach=length(seg)*.5+length(fe)+3.0;
+  if(distance(fc,(uFadeFocus+cameraPosition)*.5)<reach){
+    float f=1.0-smoothstep(1.6,3.2,fadeBoxDistance(cameraPosition,fc,fe));
+    if(fadeExtent.w<1.5){
+      for(int i=1;i<=18;i++){
+        float t=float(i)/18.0*.90;
+        float d=fadeBoxDistance(cameraPosition+seg*t,fc,fe);
+        f=max(f,1.0-smoothstep(.35,1.05,d));
+      }
+    }
+    vCameraFade=f;
+  }
+}`);
+    shader.fragmentShader=shader.fragmentShader
+      .replace('#include <common>','#include <common>\nvarying float vCameraFade;')
+      .replace('#include <clipping_planes_fragment>',`#include <clipping_planes_fragment>
+if(vCameraFade>.001){
+  float fadeNoise=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))));
+  if(vCameraFade>=.999||fadeNoise<vCameraFade)discard;
+}`);
+  };
+  mat.customProgramCacheKey=()=> 'camera-clearance-v1';
+  mat.userData.cameraFade=true;
+  mat.needsUpdate=true;
 }
 
 // ---------------------------------------------------------------- toucan
@@ -548,6 +649,7 @@ const LANDMARKS=[
 
 const PALM_TRUNK=0x8a6a48, PALM_LEAF=0x3f8f3a, PALM_LEAF2=0x55a844;
 function palm(b,x,z,h=7,s=1,r=Math.random,lean=0){
+  return b.whole(()=>{
   const segs=5;
   let px=x,pz=z;
   for(let i=0;i<segs;i++){
@@ -570,17 +672,21 @@ function palm(b,x,z,h=7,s=1,r=Math.random,lean=0){
     b.link(box,i%2?PALM_LEAF2:PALM_LEAF,mx,my,mz,ex,ey,ez,.42*s,.1*s);
   }
   b.add(ball,0x6b4a2a,px,top-.25*s,pz,.7*s,.5*s,.7*s);
+  });
 }
 function broadTree(b,x,z,s=1,r=Math.random){
+  return b.whole(()=>{
   b.add(cyl6,0x6e4f33,x,1.4*s,z,.5*s,2.8*s,.5*s);
   const greens=[0x3d8a36,0x4c9a3c,0x2f7a30];
   for(let i=0;i<3;i++){
     b.add(ball,greens[i%3],x+(r()-.5)*1.6*s,(3.2+r()*1.2)*s,z+(r()-.5)*1.6*s,(3.2+r())*s,(2.2+r()*.8)*s,(3.2+r())*s);
   }
+  });
 }
 const WALLS=[0xf3e3c3,0xf7efe0,0xf1d3a6,0xe9c9b0,0xd9e6d0,0xf6e7cf,0xe7d7ee,0xf4d7c8,0xcfe3ea];
 const ROOFS=[0xb5532f,0xa8482a,0xc0603a,0x8f4328];
 function house(b,x,z,w,d,floors,r,face){
+  return b.whole(()=>{
   const h=floors*3.1;
   const wall=WALLS[Math.floor(r()*WALLS.length)];
   b.add(box,wall,x,h/2,z,w,h,d);
@@ -594,8 +700,10 @@ function house(b,x,z,w,d,floors,r,face){
   }
   // cornice
   b.add(box,0xfbf6ea,x,h+.05,z,w+.3,.25,d+.3);
+  });
 }
 function midrise(b,x,z,w,d,floors,r,face){
+  return b.whole(()=>{
   const h=floors*3.2;
   const wall=[0xe8e2d6,0xd6e2e8,0xf1e6d2,0xc9d6dc][Math.floor(r()*4)];
   b.add(box,wall,x,h/2,z,w,h,d);
@@ -604,6 +712,7 @@ function midrise(b,x,z,w,d,floors,r,face){
     b.add(box,0x4b7f99,fx,1.8+f*3.2,z,0.08,1.6,d*.8);
   }
   b.add(box,0xffffff,x,h+.2,z,w+.2,.4,d+.2);
+  });
 }
 
 // ---------- landmarks ----------
@@ -666,10 +775,10 @@ function buildCristo(){
   }
   // flagpoles around: Santa Cruz and Bolivia flags
   const poles=[[-7,4.5],[7,4.5],[-6,-5.5],[6,-5.5]];
-  poles.forEach((p,i)=>{
+  poles.forEach((p,i)=>b.whole(()=>{
     b.add(cyl6,0xd8d8d8,p[0],6,p[1],.14,12,.14);
     if(i%2) flagBO(b,p[0],10.6,p[1]+1.2,2.2); else flagSC(b,p[0],10.6,p[1]+1.2,2.2);
-  });
+  }));
   const g=b.build();
   return {group:g,colliders:[{x:0,y:12,z:0,hx:3.4,hy:12,hz:3.4},{x:0,y:19,z:0,hx:1.8,hy:5.5,hz:1.6}]};
 }
@@ -933,6 +1042,16 @@ function buildCruz(){
  }
  const cross=c.build();
  const plaque=new THREE.Mesh(plaqueGeo,plaqueMat);
+ if(!plaqueGeo.attributes.fadeCenter){
+   plaqueGeo.computeBoundingBox();
+   const bb=plaqueGeo.boundingBox,n=plaqueGeo.attributes.position.count;
+   const c=new Float32Array(n*3),e=new Float32Array(n*4);
+   for(let i=0;i<n;i++){
+     e[i*4]=(bb.max.x-bb.min.x)/2;e[i*4+1]=(bb.max.y-bb.min.y)/2;e[i*4+2]=(bb.max.z-bb.min.z)/2;e[i*4+3]=1;
+   }
+   plaqueGeo.setAttribute('fadeCenter',new THREE.BufferAttribute(c,3));
+   plaqueGeo.setAttribute('fadeExtent',new THREE.BufferAttribute(e,4));
+ }
  plaque.position.set(0,1.14,1.37);cross.add(plaque);
  cross.position.set(-6.2,0,0);
  cross.rotation.y=-.65; // front angled toward both the avenue and approaching player
@@ -1102,11 +1221,13 @@ function buildChunk(index){
     }
   }
   const group=b.build();
-  if(lmObj) group.add(lmObj.group);
+  prepareCameraFade(group);
+  if(lmObj){prepareCameraFade(lmObj.group);group.add(lmObj.group);}
   group.userData={index,info,lmObj};
   scene.add(group);
   return group;
 }
+[plainMat,brickMat,basicMat,woodMat,pavingMat,plaqueMat].forEach(installCameraFade);
 for(let i=-2;i<CHUNKS-2;i++) chunks.push(buildChunk(i));
 
 function updateChunks(){
@@ -1134,7 +1255,15 @@ function disposeGroup(g){
 
 // ---------------------------------------------------------------- obstacles & collectibles (pooled)
 const templates={};
-function tpl(name,fn){ if(!templates[name]) templates[name]=fn(); return templates[name]; }
+function tpl(name,fn){
+  if(!templates[name]){
+    const o=templates[name]=fn();
+    const collectible=name==='mango'||name==='motacu'||name==='achachairu'||name==='heart';
+    prepareCameraFade(o,collectible?2:(name==='cable'?3:1));
+    if(!collectible)o.userData.cameraFade=true;
+  }
+  return templates[name];
+}
 function makePalmObstacle(){
   const b=new Builder();
   palm(b,0,0,9.5,1.25,seeded(3));
@@ -1252,6 +1381,38 @@ function obtain(kind){
     else if(kind==='bird') o=makeBird();
     else if(kind==='heart') o=tpl('heart',makeHeart).clone();
     else o=tpl(kind,()=>makeFruit(kind)).clone();
+    if(!o.userData.cameraFade){
+      const collectible=kind==='mango'||kind==='motacu'||kind==='achachairu'||kind==='heart';
+      // Birds and cables are positioned above the ground by their entity height.
+      prepareCameraFade(o,collectible?2:(kind==='bird'||kind==='cable'?3:1));
+      if(collectible){
+        o.traverse(m=>{
+          if(!m.isMesh||m.geometry.attributes.fadeCenter)return;
+          const geo=m.geometry;
+          geo.computeBoundingBox();
+          const bb=geo.boundingBox,n=geo.attributes.position.count;
+          const centers=new Float32Array(n*3),extents=new Float32Array(n*4);
+          for(let i=0;i<n;i++){
+            for(let k=0;k<3;k++){
+              const axis=['x','y','z'][k];
+              centers[i*3+k]=(bb.min[axis]+bb.max[axis])/2;
+              extents[i*4+k]=(bb.max[axis]-bb.min[axis])/2;
+            }
+            extents[i*4+3]=2;
+          }
+          geo.setAttribute('fadeCenter',new THREE.BufferAttribute(centers,3));
+          geo.setAttribute('fadeExtent',new THREE.BufferAttribute(extents,4));
+        });
+      }
+      if(collectible){
+        o.traverse(m=>{
+          if(m.isMesh&&m.geometry.attributes.fadeCenter&&!m.material.userData.cameraFade){
+            if(![plainMat,brickMat,basicMat,woodMat,pavingMat].includes(m.material))installCameraFade(m.material);
+          }
+        });
+      }
+      o.userData.cameraFade=true;
+    }
     scene.add(o);
   }
   o.visible=true;
@@ -1712,6 +1873,22 @@ function chaseCamera(portrait){
   const park=parkFocus(portrait);
   desiredPos.x+=park*1.8;
   desiredLook.x+=park*5.0;
+  // Keep the chase camera on the toucan's side of the Cristo Redentor.
+  const cristo=LANDMARKS[0];
+  const cameraDist=game.dist-desiredPos.z;
+  const at=cristo.at+Math.round((cameraDist-cristo.at)/CYCLE)*CYCLE;
+  const rel=at-cameraDist;
+  const weight=1-smooth((Math.abs(rel)-5)/17);
+  if(weight>0){
+    const clearance=5.4;
+    const right=Math.max(desiredPos.x,clearance);
+    const left=Math.min(desiredPos.x,-clearance);
+    const side=smooth((tp.x+2.5)/5);
+    const safeX=lerp(left,right,side);
+    const shift=(safeX-desiredPos.x)*weight;
+    desiredPos.x+=shift;
+    desiredLook.x+=shift*.65;
+  }
 }
 function frontCamera(portrait){
   const tp=toucan.root.position;
@@ -1720,8 +1897,95 @@ function frontCamera(portrait){
   frontPos.set(tp.x+Math.sin(phi)*radius,tp.y+1.05,tp.z+Math.cos(phi)*radius);
   frontLook.set(tp.x,tp.y+.05,tp.z-.15);
 }
+const introCamB=new THREE.PerspectiveCamera();
+const introPoint=new THREE.Vector3(),introDirection=new THREE.Vector3(),introScreen=new THREE.Vector3();
+const introAngles={yaw:0,pitch:0};
+const introSamples=[];
+function getIntroSamples(){
+  if(introSamples.length)return introSamples;
+  // Cache extreme vertices to keep framing checks inexpensive on mobile.
+  const dirs=[];
+  for(let i=0;i<64;i++){
+    const y=1-2*(i+.5)/64,r=Math.sqrt(1-y*y),a=i*2.399963229728653;
+    dirs.push([Math.cos(a)*r,y,Math.sin(a)*r]);
+  }
+  toucan.root.traverse(o=>{
+    if(!o.isMesh)return;
+    const p=o.geometry.attributes.position,chosen=new Set();
+    for(const d of dirs){
+      let best=-Infinity,index=0;
+      for(let i=0;i<p.count;i++){
+        const v=p.getX(i)*d[0]+p.getY(i)*d[1]+p.getZ(i)*d[2];
+        if(v>best){best=v;index=i;}
+      }
+      chosen.add(index);
+    }
+    introSamples.push({o,indices:[...chosen]});
+  });
+  return introSamples;
+}
+function introLook(){
+  introDirection.set(Math.sin(introAngles.yaw)*Math.cos(introAngles.pitch),Math.sin(introAngles.pitch),-Math.cos(introAngles.yaw)*Math.cos(introAngles.pitch));
+  introDirection.add(camera.position);
+  camera.lookAt(introDirection);
+  camera.updateMatrixWorld(true);
+}
+function frameIntroToucan(u){
+  toucan.root.updateMatrixWorld(true);
+  introCamB.position.copy(desiredPos);
+  introCamB.fov=camera.fov;introCamB.aspect=camera.aspect;
+  introCamB.updateProjectionMatrix();
+  introCamB.lookAt(desiredLook);
+  introCamB.updateMatrixWorld(true);
+  introScreen.copy(frontLook).project(introCamB);
+  // Move the toucan smoothly across the screen to its normal flight position.
+  const k=smooth((u-.12)/.88);
+  const targetX=introScreen.x*k,targetY=introScreen.y*k;
+  introDirection.copy(frontLook).sub(camera.position).normalize();
+  introAngles.yaw=Math.atan2(introDirection.x,-introDirection.z);
+  introAngles.pitch=Math.atan2(introDirection.y,Math.hypot(introDirection.x,introDirection.z));
+  const tv=Math.tan(THREE.MathUtils.degToRad(camera.fov/2)),th=tv*camera.aspect;
+  for(let i=0;i<4;i++){
+    introLook();
+    introPoint.copy(frontLook).project(camera);
+    introAngles.yaw+=Math.atan(introPoint.x*th)-Math.atan(targetX*th);
+    introAngles.pitch+=Math.atan(introPoint.y*tv)-Math.atan(targetY*tv);
+  }
+  const samples=getIntroSamples();
+  for(let iter=0;iter<5;iter++){
+    introLook();
+    let x0=Infinity,x1=-Infinity,y0=Infinity,y1=-Infinity;
+    for(const {o,indices} of samples){
+      const pos=o.geometry.attributes.position;
+      for(const i of indices){
+        introPoint.fromBufferAttribute(pos,i).applyMatrix4(o.matrixWorld).project(camera);
+        x0=Math.min(x0,introPoint.x);x1=Math.max(x1,introPoint.x);
+        y0=Math.min(y0,introPoint.y);y1=Math.max(y1,introPoint.y);
+      }
+    }
+    const lx=.80,top=.76,bottom=lerp(-.76,-.92,smooth((u-.65)/.35));
+    if(x1-x0>2*lx||y1-y0>top-bottom){
+      introDirection.copy(camera.position).sub(toucan.root.position).normalize();
+      const scale=Math.max(.08,Math.max((x1-x0)/(2*lx),(y1-y0)/(top-bottom))-1);
+      camera.position.addScaledVector(introDirection,camera.position.distanceTo(toucan.root.position)*scale);
+      continue;
+    }
+    let changed=false;
+    if(x0< -lx){introAngles.yaw+=Math.atan(x0*th)-Math.atan(-lx*th);changed=true;}
+    else if(x1>lx){introAngles.yaw+=Math.atan(x1*th)-Math.atan(lx*th);changed=true;}
+    if(y0<bottom){introAngles.pitch+=Math.atan(y0*tv)-Math.atan(bottom*tv);changed=true;}
+    else if(y1>top){introAngles.pitch+=Math.atan(y1*tv)-Math.atan(top*tv);changed=true;}
+    if(!changed)break;
+  }
+  introLook();
+}
 let baseFov=58;
 function updateCamera(dt){
+  updateCameraFrame(dt);
+  cameraFadeUniforms.uFadeFocus.value.copy(toucan.root.position);
+  cameraFadeUniforms.uFadeEnabled.value=game.state==='menu'?0:1;
+}
+function updateCameraFrame(dt){
   const portrait=camera.aspect<1;
   const tp=toucan.root.position;
   if(game.state==='paused')return;
@@ -1738,11 +2002,15 @@ function updateCamera(dt){
     const a0=Math.atan2(fx,fz);
     let a1=Math.atan2(ex,ez);
     // Stop exactly at the chase camera framing.
-    const radius=lerp(Math.hypot(fx,fz),Math.hypot(ex,ez),u);
+    // Give the toucan extra room during the intro, especially in portrait mode.
+    const room=portrait?(1-u)*1.2:16*u*u*(1-u)*(1-u)*.8;
+    const radius=lerp(Math.hypot(fx,fz),Math.hypot(ex,ez),u)+room;
     const angle=lerp(a0,a1,u);
     camera.position.set(tp.x+Math.sin(angle)*radius,lerp(frontPos.y,desiredPos.y,u),tp.z+Math.cos(angle)*radius);
-    look.copy(frontLook).lerp(desiredLook,smooth((u-.08)/.92));
-    camera.lookAt(look);
+    frameIntroToucan(u);
+    camera.getWorldDirection(introDirection);
+    look.copy(camera.position).addScaledVector(introDirection,lerp(frontLook.distanceTo(camera.position),desiredLook.distanceTo(desiredPos),u));
+    if(u>=1){camera.position.copy(desiredPos);camera.lookAt(look.copy(desiredLook));}
     skyDome.position.copy(camera.position);
     return;
   }
