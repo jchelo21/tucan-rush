@@ -1,6 +1,6 @@
 # Tucán Rush · Santa Cruz de la Sierra
 
-Juego 3D para el navegador, hecho con Three.js. Un tucán toco vuela sin parar sobre los anillos de Santa Cruz de la Sierra, esquiva obstáculos, recoge frutas y pasa junto a monumentos de la ciudad.
+Juego 3D para el navegador, hecho con Three.js. Los árboles de copa ancha usan ez-tree (MIT, © 2024 Daniel Greenheck). Un tucán toco vuela sin parar sobre los anillos de Santa Cruz de la Sierra, esquiva obstáculos, recoge frutas y pasa junto a monumentos de la ciudad.
 
 **Juega aquí:** [https://jchelo21.github.io/tucan-rush/](https://jchelo21.github.io/tucan-rush/)
 
@@ -57,6 +57,8 @@ Los cinco se repiten a lo largo del recorrido, cada 1300 m.
 
 - `index.html`: el juego completo (escena, interfaz y lógica).
 - `vendor/three.module.js`: Three.js r170, incluido localmente. No usa CDN.
+- `vendor/ez-tree.es.js`: ez-tree 1.1.0 de Daniel Greenheck (licencia MIT), incluido localmente y reducido a las texturas que usa el juego. Genera los árboles de hoja ancha, los tajibo amarillo y rosado y los toborochis. Las palmeras siguen siendo low-poly propias.
+- `vendor/ez-tree.LICENSE.txt`: aviso de licencia MIT de ez-tree.
 - `og-preview.jpg`: imagen de vista previa para compartir el juego.
 - `README.md`: este archivo.
 

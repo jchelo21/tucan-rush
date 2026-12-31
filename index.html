@@ -22,7 +22,7 @@
 <meta name="twitter:image" content="https://jchelo21.github.io/tucan-rush/og-preview.jpg" />
 <meta name="twitter:image:alt" content="Tucán de Tucán Rush volando hacia el Cristo Redentor en Santa Cruz de la Sierra" />
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cellipse cx='12' cy='18' rx='9' ry='7' fill='%231b1b1f'/%3E%3Cpath d='M18 13c6-3 12-1 13 2-2 4-8 5-13 3z' fill='%23f5a623'/%3E%3Cpath d='M27 13.6c2 .3 3.4 1 4 1.6-.6 1.4-2 2.3-4 2.6z' fill='%23111'/%3E%3Ccircle cx='16' cy='15' r='2.2' fill='%233f8fd6'/%3E%3Ccircle cx='16' cy='15' r='1' fill='%23111'/%3E%3C/svg%3E">
-<script type="importmap">{"imports":{"three":"./vendor/three.module.js"}}</script>
+<script type="importmap">{"imports":{"three":"./vendor/three.module.js","ez-tree":"./vendor/ez-tree.es.js"}}</script>
 <script>
 (function(){
   function show(msg){
@@ -295,6 +295,14 @@ body.ui-hidden #intro-overlay{visibility:hidden}
 
 <script type="module">
 import * as THREE from 'three';
+// Load ez-tree after Three.js has initialized, with its own random stream.
+// TextureLoader assigns UUIDs via Math.random; isolating only that load keeps
+// the game's later obstacle and fruit sequence identical to the previous version.
+const __ezSavedRandom=Math.random;
+let __ezLoadSeed=0x51f2a9c3;
+Math.random=()=>{ __ezLoadSeed=(Math.imul(__ezLoadSeed,1664525)+1013904223)>>>0; return __ezLoadSeed/4294967296; };
+const { Tree, TreePreset }=await import('ez-tree');
+Math.random=__ezSavedRandom;
 
 const $ = id => document.getElementById(id);
 const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
@@ -1067,6 +1075,251 @@ const LANDMARKS=[
   {id:'cruz',at:1210,name:'La Cruz',sub:'Parque Urbano Central',side:1},
 ];
 
+
+// ---------------------------------------------------------------- ez-tree trees
+// Procedural trees generated once with ez-tree (MIT, Daniel Greenheck) and reused by cloning.
+const ezTreeStats={genMs:0,variants:0};
+function ezMerge(a,b){for(const k in b){ if(b[k]&&typeof b[k]==='object'&&!Array.isArray(b[k])) ezMerge(a[k],b[k]); else a[k]=b[k];}}
+function ezMake(preset,opts){
+  const t=new Tree();
+  const o=structuredClone(TreePreset[preset]);
+  if(opts) ezMerge(o,opts);
+  t.loadFromJson(o);
+  return t;
+}
+function ezLambert(src,leaves){
+  const m=new THREE.MeshLambertMaterial({map:src.map,color:src.color.clone(),side:leaves?THREE.DoubleSide:THREE.FrontSide,alphaTest:leaves?src.alphaTest:0});
+  if(!leaves&&src.normalMap){m.normalMap=src.normalMap;}
+  if(leaves){
+    // Photographic leaf cards are darker than the game's flat low-poly greens.
+    m.color.multiplyScalar(1.45);
+    m.emissive.copy(src.color).multiplyScalar(0.22);
+  }
+  installCameraFade(m);
+  return m;
+}
+function ezFadeAttrs(geo){
+  geo.computeBoundingBox();
+  const bb=geo.boundingBox,n=geo.attributes.position.count;
+  const centers=new Float32Array(n*3),extents=new Float32Array(n*4);
+  const ax=['x','y','z'];
+  for(let i=0;i<n;i++){
+    for(let k=0;k<3;k++){
+      centers[i*3+k]=(bb.min[ax[k]]+bb.max[ax[k]])/2;
+      extents[i*4+k]=(bb.max[ax[k]]-bb.min[ax[k]])/2;
+    }
+    extents[i*4+3]=1;
+  }
+  geo.setAttribute('fadeCenter',new THREE.BufferAttribute(centers,3));
+  geo.setAttribute('fadeExtent',new THREE.BufferAttribute(extents,4));
+  geo.userData.shared=true;
+}
+function ezFinishMesh(mesh,leaves){
+  mesh.material=ezLambert(mesh.material,leaves);
+  ezFadeAttrs(mesh.geometry);
+  mesh.castShadow=false;mesh.receiveShadow=false;
+  if(leaves)mesh.userData.ezLeaves=true;
+}
+// Crown filler: a few low-poly blobs in the foliage colour, hidden inside the leaf cards,
+// so the crown reads full like the rest of the low-poly city.
+function ezCrownFill(group,color,cx,cy,cz,rx,ry,rz){
+  const m=leafMat;
+  const g=new THREE.IcosahedronGeometry(1,1);
+  const mesh=new THREE.Mesh(g,m);
+  mesh.position.set(cx,cy,cz);mesh.scale.set(rx,ry,rz);
+  const geo=g.clone();
+  geo.scale(rx,ry,rz);geo.translate(cx,cy,cz);
+  mesh.geometry=geo;
+  const n=geo.attributes.position.count;
+  const col=new THREE.Color(color),c=new Float32Array(n*3);
+  for(let i=0;i<n;i++){c[i*3]=col.r;c[i*3+1]=col.g;c[i*3+2]=col.b;}
+  geo.setAttribute('color',new THREE.BufferAttribute(c,3));
+  ezFadeAttrs(geo);
+  mesh.userData.ezFill=true; mesh.visible=false;
+  group.add(mesh);
+}
+function ezNormalize(group,targetH){
+  const box=new THREE.Box3().setFromObject(group);
+  const sc=targetH/(box.max.y-box.min.y);
+  const inner=new THREE.Group();
+  for(const ch of [...group.children]) inner.add(ch);
+  inner.scale.setScalar(sc);
+  inner.position.y=-box.min.y*sc;
+  group.add(inner);
+  return group;
+}
+function ezBottleTrunk(H,Rb,Rm,Rt,barkSrc,tint){
+  const pts=[];
+  for(let k=0;k<=12;k++){
+    const u=k/12; let rad;
+    if(u<0.45) rad=Rb+(Rm-Rb)*Math.sin(u/0.45*Math.PI/2);
+    else rad=Rt+(Rm-Rt)*Math.pow(Math.cos((u-0.45)/0.55*Math.PI/2),1.3);
+    pts.push(new THREE.Vector2(rad,u*H));
+  }
+  pts.push(new THREE.Vector2(0,H));
+  const geo=new THREE.LatheGeometry(pts,9);
+  const mat=ezLambert(barkSrc,false);
+  mat.map=barkSrc.map; mat.color.set(tint);
+  const mesh=new THREE.Mesh(geo,mat);
+  ezFadeAttrs(geo);
+  return mesh;
+}
+const EZ_VARIANTS=[];
+const ezSharedMats=new Map();
+function buildEzVariants(){
+  const t0=performance.now();
+  // Three.js assigns UUIDs with Math.random. Keep that from shifting the
+  // game's later random layout (obstacles, fruit, roadside placement).
+  const savedRandom=Math.random;
+  let ezSeed=0x9e3779b9;
+  Math.random=()=>{ ezSeed=(Math.imul(ezSeed,1664525)+1013904223)>>>0; return ezSeed/4294967296; };
+  try{
+  buildEzVariantsInner();
+  } finally { Math.random=savedRandom; }
+}
+function buildEzVariantsInner(){
+  const t0=performance.now();
+  const lowSeg={segments:{0:5,1:4,2:3,3:3}};
+  const defs=[
+    {name:'ficus',preset:'Oak Small',h:7.2,opts:{branch:{levels:2,segments:{0:5,1:3,2:3,3:3},sections:{0:5,1:3,2:3,3:2},children:{0:7,1:5}},leaves:{count:16,size:3.3,tint:0x86d45a}}},
+    {name:'tajiboAmarillo',preset:'Ash Small',h:7.6,opts:{branch:{levels:2,segments:{0:5,1:3,2:3},sections:{0:5,1:3,2:3},children:{0:8,1:4}},leaves:{type:'aspen',count:22,size:3.6,tint:0xffe27a}}},
+    {name:'tajiboRosado',preset:'Oak Medium',h:8.0,opts:{branch:{levels:2,segments:{0:5,1:3,2:3},sections:{0:5,1:3,2:3},children:{0:6,1:4}},leaves:{type:'aspen',count:20,size:4.6,tint:0xff8ec0}}},
+    {name:'toborochiRosado',tobo:true,h:10.5,crown:'pink'},
+    {name:'toborochiVerde',tobo:true,h:10.5,crown:'green'},
+  ];
+  for(const d of defs){
+    const g=new THREE.Group();
+    if(!d.tobo){
+      const t=ezMake(d.preset,d.opts);
+      ezFinishMesh(t.branchesMesh,false); ezFinishMesh(t.leavesMesh,true);
+      g.add(t.branchesMesh); g.add(t.leavesMesh);
+      const lb=new THREE.Box3().setFromBufferAttribute?null:null;
+      t.leavesMesh.geometry.computeBoundingBox();
+      const bb=t.leavesMesh.geometry.boundingBox;
+    }else{
+      const oak=ezMake('Oak Small');
+      const trunk=ezBottleTrunk(6.2,0.75,1.45,0.5,oak.branchesMesh.material,0xffffff);
+      trunk.material.map=null; trunk.material.normalMap=null; trunk.material.color.set(0x8fae62); trunk.material.needsUpdate=true;
+      g.add(trunk);
+      const crown=d.crown==='pink'
+        ? ezMake('Oak Small',{branch:{levels:2,length:{0:10},segments:{0:5,1:3,2:3},sections:{0:5,1:3,2:3},children:{0:7,1:5}},leaves:{type:'aspen',tint:0xff8ec0,count:20,size:3.8}})
+        : ezMake('Oak Small',{branch:{levels:2,length:{0:10},segments:{0:5,1:3,2:3},sections:{0:5,1:3,2:3},children:{0:7,1:5}},leaves:{tint:0x7fbf5a,count:16,size:3.2}});
+      ezFinishMesh(crown.branchesMesh,false); ezFinishMesh(crown.leavesMesh,true);
+      const cb=new THREE.Box3().setFromObject(crown);
+      const cw=d.crown==='pink'?11:10.5;
+      const cs=cw/(cb.max.x-cb.min.x);
+      const cg=new THREE.Group();
+      cg.add(crown.branchesMesh); cg.add(crown.leavesMesh);
+      crown.leavesMesh.geometry.computeBoundingBox();
+      const bb=crown.leavesMesh.geometry.boundingBox;
+      cg.scale.setScalar(cs);
+      cg.position.y=5.0-cb.min.y*cs;
+      g.add(cg);
+    }
+    ezNormalize(g,d.h);
+    // Share materials across variants so each chunk merges into few draw calls.
+    g.traverse(m=>{
+      if(!m.isMesh)return;
+      const key=m.userData.ezLeaves?'L'+m.material.color.getHexString()+m.material.map.uuid:(m.material.map?'B':'T');
+      if(!ezSharedMats.has(key)){
+        if(!m.userData.ezLeaves&&m.material.map){m.material.color.set(0xfff3d1);}
+        ezSharedMats.set(key,m.material);
+      }
+      m.material=ezSharedMats.get(key);
+    });
+    g.userData.ezVariant=d.name;
+    EZ_VARIANTS.push(g);
+  }
+  ezTreeStats.genMs=performance.now()-t0;
+  ezTreeStats.variants=EZ_VARIANTS.length;
+}
+let ezReady=false;
+function ezHash(a,b,c){let h=(Math.imul(a|0,374761393)+Math.imul(b|0,668265263)+Math.imul(c|0,2246822519))>>>0;h=Math.imul(h^(h>>>13),1274126177)>>>0;return ((h^(h>>>16))>>>0)/4294967296;}
+let _ezPlace=null; const _ezM=new THREE.Matrix4(), _ezNM=new THREE.Matrix3(), _ezV=new THREE.Vector3();
+function addEzTrees(group,list,salt){
+  if(!list||!list.length)return;
+  const savedRandom=Math.random;
+  let ezSeed=(0x85ebca6b ^ Math.imul(salt|0,0x27d4eb2d))>>>0;
+  Math.random=()=>{ ezSeed=(Math.imul(ezSeed,1664525)+1013904223)>>>0; return ezSeed/4294967296; };
+  try{
+  addEzTreesInner(group,list,salt);
+  } finally { Math.random=savedRandom; }
+}
+function addEzTreesInner(group,list,salt){
+  if(!_ezPlace)_ezPlace=new THREE.Object3D();
+  if(!ezReady){buildEzVariants();ezReady=true;}
+  // Merge all trees of this chunk into one mesh per material (few draw calls).
+  const buckets=new Map();
+  list.forEach(([x,z,s],i)=>{
+    const u=ezHash(salt,Math.round(x*10),Math.round(z*10)+i);
+    // weights: ficus 36%, tajibo amarillo 20%, tajibo rosado 20%, toborochi rosado 12%, toborochi verde 12%
+    const vi=u<0.36?0:u<0.56?1:u<0.76?2:u<0.88?3:4;
+    const variant=EZ_VARIANTS[vi];
+    _ezPlace.position.set(x,0,z);
+    _ezPlace.rotation.set(0,ezHash(salt+7,i,Math.round(z*10))*TAU,0);
+    _ezPlace.scale.setScalar(0.82*s*(vi>=3?0.95:1));
+    _ezPlace.updateMatrix();
+    variant.updateMatrixWorld(true);
+    variant.traverse(mesh=>{
+      if(!mesh.isMesh)return;
+      _ezM.multiplyMatrices(_ezPlace.matrix,mesh.matrixWorld);
+      _ezNM.getNormalMatrix(_ezM);
+      const leaves=!!mesh.userData.ezLeaves;
+      const key=mesh.material.uuid+(leaves?'|L':'|B');
+      if(!buckets.has(key))buckets.set(key,{mat:mesh.material,leaves,p:[],n:[],u:[],idx:[],fc:[],fe:[],trees:0});
+      const bk=buckets.get(key);
+      const geo=mesh.geometry,pos=geo.attributes.position,nor=geo.attributes.normal,uv=geo.attributes.uv;
+      const base=bk.p.length/3;
+      let x0=Infinity,y0=Infinity,z0=Infinity,x1=-Infinity,y1=-Infinity,z1=-Infinity;
+      for(let k=0;k<pos.count;k++){
+        _ezV.fromBufferAttribute(pos,k).applyMatrix4(_ezM);
+        bk.p.push(_ezV.x,_ezV.y,_ezV.z);
+        if(_ezV.x<x0)x0=_ezV.x;if(_ezV.y<y0)y0=_ezV.y;if(_ezV.z<z0)z0=_ezV.z;
+        if(_ezV.x>x1)x1=_ezV.x;if(_ezV.y>y1)y1=_ezV.y;if(_ezV.z>z1)z1=_ezV.z;
+        _ezV.fromBufferAttribute(nor,k).applyMatrix3(_ezNM).normalize();
+        bk.n.push(_ezV.x,_ezV.y,_ezV.z);
+        bk.u.push(uv.getX(k),uv.getY(k));
+      }
+      // one fade box per tree (all parts of a tree share roughly the same volume)
+      for(let k=0;k<pos.count;k++){
+        bk.fc.push((x0+x1)/2,(y0+y1)/2,(z0+z1)/2);
+        bk.fe.push((x1-x0)/2,(y1-y0)/2,(z1-z0)/2,1);
+      }
+      const ind=geo.index;
+      if(ind){for(let k=0;k<ind.count;k++)bk.idx.push(ind.getX(k)+base);}
+      else{for(let k=0;k<pos.count;k++)bk.idx.push(k+base);}
+    });
+  });
+  for(const bk of buckets.values()){
+    const g=new THREE.BufferGeometry();
+    g.setAttribute('position',new THREE.Float32BufferAttribute(bk.p,3));
+    g.setAttribute('normal',new THREE.Float32BufferAttribute(bk.n,3));
+    g.setAttribute('uv',new THREE.Float32BufferAttribute(bk.u,2));
+    g.setAttribute('fadeCenter',new THREE.Float32BufferAttribute(bk.fc,3));
+    g.setAttribute('fadeExtent',new THREE.Float32BufferAttribute(bk.fe,4));
+    g.setIndex(bk.idx);
+    g.computeBoundingSphere();
+    const m=new THREE.Mesh(g,bk.mat);
+    m.userData.ezMerged=true;
+    if(bk.leaves)m.userData.ezLeaves=true;
+    group.add(m);
+  }
+}
+// Distance LOD: far chunks draw only trunks/branches (leaves are the costly alpha-tested part).
+const EZ_LEAF_LOD=190;
+function updateEzLod(){
+  for(const c of chunks){
+    for(const host of [c,c.userData.lmObj&&c.userData.lmObj.group]){
+      if(!host)continue;
+      for(const m of host.children){
+        if(!m.userData.ezLeaves)continue;
+        const wz=m.getWorldPosition(_ezV).z;
+        m.visible = wz > -EZ_LEAF_LOD;
+      }
+    }
+  }
+}
+
 const PALM_TRUNK=0x8a6a48, PALM_LEAF=0x3f8f3a, PALM_LEAF2=0x55a844;
 function palm(b,x,z,h=7,s=1,r=Math.random,lean=0){
   return b.whole(()=>{
@@ -1095,13 +1348,10 @@ function palm(b,x,z,h=7,s=1,r=Math.random,lean=0){
   });
 }
 function broadTree(b,x,z,s=1,r=Math.random){
-  return b.whole(()=>{
-  b.add(cyl6,0x6e4f33,x,1.4*s,z,.5*s,2.8*s,.5*s,0,0,0,barkMat);
-  const greens=[0x3d8a36,0x4c9a3c,0x2f7a30];
-  for(let i=0;i<3;i++){
-    b.add(ball,greens[i%3],x+(r()-.5)*1.6*s,(3.2+r()*1.2)*s,z+(r()-.5)*1.6*s,(3.2+r())*s,(2.2+r()*.8)*s,(3.2+r())*s,0,0,0,leafMat);
-  }
-  });
+  // Replaced by ez-tree models (added after build). Consume the same 18 random
+  // numbers as the old blob tree so the rest of the chunk layout is unchanged.
+  for(let i=0;i<18;i++) r();
+  (b.ezTrees||(b.ezTrees=[])).push([x,z,s]);
 }
 const WALLS=[0xf3e3c3,0xf7efe0,0xf1d3a6,0xe9c9b0,0xd9e6d0,0xf6e7cf,0xe7d7ee,0xf4d7c8,0xcfe3ea];
 const ROOFS=[0xb5532f,0xa8482a,0xc0603a,0x8f4328];
@@ -1511,6 +1761,7 @@ function buildCruz(){
   [10,-21,1.15],[10,21,1.2]
  ];
  for(const [x,z,sc] of trees)broadTree(b,x,z,sc,r);
+ const cruzTrees=b.ezTrees||[];
  palm(b,11,-10,8,1.05,r,.4);palm(b,11,12,8.5,1.05,r,-.3);
  // low flower beds
  for(const z of [-21,21])for(let i=0;i<8;i++){
@@ -1528,6 +1779,7 @@ function buildCruz(){
    }
  }
  g.add(cross);
+ addEzTrees(g,cruzTrees,77);
  return {group:g,colliders:[]};
 }
 
@@ -1641,6 +1893,7 @@ function buildChunk(index){
     }
   }
   const group=b.build();
+  addEzTrees(group,b.ezTrees,index);
   prepareCameraFade(group);
   if(lmObj){prepareCameraFade(lmObj.group);group.add(lmObj.group);}
   group.userData={index,info,lmObj};
@@ -2190,6 +2443,7 @@ const animation={phase:0,glide:0,bank:0,yaw:0,pitch:0};
 function updateWorld(dt){
   visualTime+=dt;
   updateChunks();
+  updateEzLod();
   for(const e of entities){
     let z=-(e.s-game.dist);
     if(e.kind==='micro'){
