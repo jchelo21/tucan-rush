@@ -48,6 +48,10 @@ Modelos low-poly hechos con primitivas de Three.js, a partir de fotos de referen
 
 Los cinco se repiten a lo largo del recorrido, cada 1300 m.
 
+## Sonido
+
+Los efectos y los cantos ocasionales de aves se generan con [ZzFX](https://github.com/KilledByAPixel/ZzFX), sin archivos de audio externos. El audio comienza con la primera interacción. El botón ♪ silencia el juego y guarda la preferencia en el navegador.
+
 ## Parámetros de depuración
 
 - `?monumento=cristo`, `?monumento=chiriguano`, `?monumento=madre`, `?monumento=catedral` o `?monumento=cruz` empieza cerca de ese monumento.
@@ -59,6 +63,8 @@ Los cinco se repiten a lo largo del recorrido, cada 1300 m.
 - `vendor/three.module.js`: Three.js r170, incluido localmente. No usa CDN.
 - `vendor/ez-tree.es.js`: ez-tree 1.1.0 de Daniel Greenheck (licencia MIT), incluido localmente y reducido a las texturas que usa el juego. Genera los árboles de hoja ancha, los tajibo amarillo y rosado y los toborochis. Las palmeras siguen siendo low-poly propias.
 - `vendor/ez-tree.LICENSE.txt`: aviso de licencia MIT de ez-tree.
+- `vendor/zzfx.js`: ZzFX 1.4.1 de Frank Force (licencia MIT), genera los efectos de sonido y el ambiente. Se modificó solo para crear el contexto de audio después de la primera interacción.
+- `vendor/zzfx.LICENSE.txt`: aviso de licencia MIT de ZzFX.
 - `og-preview.jpg`: imagen de vista previa para compartir el juego.
 - `README.md`: este archivo.
 
